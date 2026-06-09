@@ -2,6 +2,13 @@
 
 Streamlit MVP console for a PDF automation platform. The app presents the product as a workflow platform for PDF generation, PDF operations, conversion, OCR, extraction, secure storage, and worker-backed processing.
 
+## Live Demo
+🔗 https://pdf-automation-platform.streamlit.app/
+
+## Overview
+An intelligent PDF processing and automation platform designed to simplify document workflows.
+
+
 ## Run In VS Code
 
 Open this folder in VS Code:
