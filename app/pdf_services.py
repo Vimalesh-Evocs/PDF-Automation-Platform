@@ -4,6 +4,7 @@ import base64
 import csv
 import difflib
 import html
+import os
 import re
 import shutil
 import subprocess
@@ -62,6 +63,15 @@ def read_bytes(file_or_bytes: Any) -> bytes:
     if hasattr(file_or_bytes, "getvalue"):
         return file_or_bytes.getvalue()
     raise UserFacingError("The uploaded file could not be read.")
+
+
+class _MemoryUpload:
+    def __init__(self, name: str, data: bytes):
+        self.name = name
+        self._data = data
+
+    def getvalue(self) -> bytes:
+        return self._data
 
 
 def file_extension(file_name: str) -> str:
@@ -615,45 +625,428 @@ def _configure_docx_page(section: Any, width: float, height: float, margin: floa
     section.right_margin = shared.Pt(margin)
 
 
-def _pdf_to_word_visual(file: Any, source: Any, fields: dict[str, Any]) -> dict[str, Any]:
-    docx = require_package("docx", "python-docx")
-    shared = __import__("docx.shared", fromlist=["Pt"])
-    enum_section = __import__("docx.enum.section", fromlist=["WD_SECTION"])
+def _bbox_intersects(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+
+def _add_hyperlink_run(paragraph: Any, text: str, url: str, span: dict[str, Any], shared: Any) -> None:
+    relationship = __import__("docx.opc.constants", fromlist=["RELATIONSHIP_TYPE"])
+    oxml = __import__("docx.oxml", fromlist=["OxmlElement"])
+    ns = __import__("docx.oxml.ns", fromlist=["qn"])
+
+    part = paragraph.part
+    relationship_id = part.relate_to(url, relationship.RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+    hyperlink = oxml.OxmlElement("w:hyperlink")
+    hyperlink.set(ns.qn("r:id"), relationship_id)
+
+    run_element = oxml.OxmlElement("w:r")
+    properties = oxml.OxmlElement("w:rPr")
+    color = oxml.OxmlElement("w:color")
+    color.set(ns.qn("w:val"), "0563C1")
+    underline = oxml.OxmlElement("w:u")
+    underline.set(ns.qn("w:val"), "single")
+    properties.append(color)
+    properties.append(underline)
+    run_element.append(properties)
+
+    text_element = oxml.OxmlElement("w:t")
+    text_element.text = text
+    run_element.append(text_element)
+    hyperlink.append(run_element)
+    paragraph._p.append(hyperlink)
+
+
+def _add_styled_run(paragraph: Any, span: dict[str, Any], shared: Any, hyperlink: str | None = None) -> bool:
+    text = span.get("text", "")
+    if not text:
+        return False
+    if hyperlink:
+        _add_hyperlink_run(paragraph, text, hyperlink, span, shared)
+        return True
+
+    run = paragraph.add_run(text)
+    font_name = str(span.get("font", ""))
+    flags = int(span.get("flags", 0))
+    run.bold = bool(flags & 16 or "bold" in font_name.lower())
+    run.italic = bool(flags & 2 or "italic" in font_name.lower() or "oblique" in font_name.lower())
+    run.font.superscript = bool(flags & 1)
+    run.font.underline = "underline" in font_name.lower()
+    run.font.strike = "strike" in font_name.lower()
+    run.font.size = shared.Pt(max(1, float(span.get("size", 11))))
+    color = _pdf_color_to_rgb(span.get("color"))
+    if color:
+        run.font.color.rgb = shared.RGBColor(*color)
+    if font_name:
+        run.font.name = font_name.split("+")[-1]
+    return True
+
+
+def _line_alignment(line_bbox: tuple[float, float, float, float], page_width: float) -> int:
     enum_text = __import__("docx.enum.text", fromlist=["WD_ALIGN_PARAGRAPH"])
+    x0, _, x1, _ = line_bbox
+    line_width = x1 - x0
+    center_delta = abs(((x0 + x1) / 2) - (page_width / 2))
+    if center_delta < page_width * 0.04 and line_width < page_width * 0.82:
+        return enum_text.WD_ALIGN_PARAGRAPH.CENTER
+    if x0 > page_width * 0.55:
+        return enum_text.WD_ALIGN_PARAGRAPH.RIGHT
+    return enum_text.WD_ALIGN_PARAGRAPH.LEFT
 
-    document = docx.Document()
-    if fields.get("include_conversion_metadata"):
-        document.core_properties.subject = "Visual-fidelity PDF conversion"
-        document.core_properties.keywords = "pdf, conversion, visual-fidelity"
 
-    scale = float(fields.get("pdf_render_scale", fields.get("image_export_scale", 2.4)))
-    for page_index, page in enumerate(source):
-        section = document.sections[-1] if page_index == 0 else document.add_section(enum_section.WD_SECTION.NEW_PAGE)
-        _configure_docx_page(section, page.rect.width, page.rect.height)
-        pixmap = _render_page_pixmap(page, scale, alpha=False)
-        paragraph = document.add_paragraph()
-        paragraph.alignment = enum_text.WD_ALIGN_PARAGRAPH.CENTER
-        paragraph.paragraph_format.space_before = shared.Pt(0)
-        paragraph.paragraph_format.space_after = shared.Pt(0)
-        paragraph.paragraph_format.line_spacing = 1
-        run = paragraph.add_run()
-        run.add_picture(BytesIO(pixmap.tobytes("png")), width=shared.Pt(page.rect.width), height=shared.Pt(page.rect.height))
+def _table_data_by_page(file: Any) -> dict[int, list[dict[str, Any]]]:
+    try:
+        pdfplumber = require_package("pdfplumber")
+    except UserFacingError:
+        return {}
 
-    output = BytesIO()
-    document.save(output)
-    result = make_download(f"{safe_base_name(file.name)}.docx", output.getvalue(), MIME_TYPES["docx"])
-    return _add_result_note(
-        result,
-        "Used visual-fidelity PDF to Word conversion. Each PDF page is preserved as a full-page image for near-identical layout; use editable mode when Word-native text editing is more important than appearance.",
+    pages: dict[int, list[dict[str, Any]]] = {}
+    try:
+        with pdfplumber.open(BytesIO(read_bytes(file))) as pdf:
+            for index, page in enumerate(pdf.pages):
+                page_tables = []
+                for table in page.find_tables() or []:
+                    data = table.extract() or []
+                    if data:
+                        page_tables.append({"bbox": tuple(table.bbox), "data": data})
+                pages[index] = page_tables
+    except Exception:
+        return {}
+    return pages
+
+
+def _add_native_table(document: Any, table_info: dict[str, Any], shared: Any) -> None:
+    table_data = table_info["data"]
+    rows = len(table_data)
+    cols = max(len(row or []) for row in table_data)
+    if not rows or not cols:
+        return
+
+    table = document.add_table(rows=rows, cols=cols)
+    table.style = "Table Grid"
+    x0, _, x1, _ = table_info["bbox"]
+    col_width = max(24, (x1 - x0) / cols)
+    for row_index, row in enumerate(table_data):
+        for col_index in range(cols):
+            cell = table.cell(row_index, col_index)
+            cell.width = shared.Pt(col_width)
+            value = row[col_index] if row and col_index < len(row) and row[col_index] is not None else ""
+            cell.text = str(value)
+
+
+def _image_bytes_for_docx(image_bytes: bytes) -> bytes:
+    try:
+        image_module = require_package("PIL.Image", "Pillow")
+        image = image_module.open(BytesIO(image_bytes))
+        output = BytesIO()
+        if image.mode in ("RGBA", "P"):
+            image = image.convert("RGB")
+        image.save(output, format="PNG")
+        return output.getvalue()
+    except Exception:
+        return image_bytes
+
+
+def _render_pdf_similarity_pages(pdf_data: bytes, scale: float = 0.75, max_pages: int = 6) -> list[Any]:
+    fitz = get_fitz()
+    image_module = require_package("PIL.Image", "Pillow")
+    doc = fitz.open(stream=pdf_data, filetype="pdf")
+    pages = []
+    try:
+        matrix = fitz.Matrix(scale, scale)
+        for page in list(doc)[:max_pages]:
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+            pages.append(image_module.open(BytesIO(pixmap.tobytes("png"))).convert("RGB"))
+    finally:
+        doc.close()
+    return pages
+
+
+def _image_similarity(left: Any, right: Any) -> float:
+    image_chops = require_package("PIL.ImageChops", "Pillow")
+    image_stat = require_package("PIL.ImageStat", "Pillow")
+    if left.size != right.size:
+        right = right.resize(left.size)
+    diff = image_chops.difference(left, right)
+    stat = image_stat.Stat(diff)
+    rms = (sum(value * value for value in stat.rms) / max(1, len(stat.rms))) ** 0.5
+    return max(0.0, min(1.0, 1.0 - (rms / 255.0)))
+
+
+def _pdf_page_metrics(pdf_data: bytes, max_pages: int = 6) -> list[dict[str, Any]]:
+    fitz = get_fitz()
+    doc = fitz.open(stream=pdf_data, filetype="pdf")
+    metrics: list[dict[str, Any]] = []
+    try:
+        for page in list(doc)[:max_pages]:
+            fonts: set[str] = set()
+            line_boxes: list[tuple[float, float, float, float]] = []
+            for block in page.get_text("dict").get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    line_boxes.append(tuple(line.get("bbox", (0, 0, 0, 0))))
+                    for span in line.get("spans", []):
+                        font_name = str(span.get("font", "")).split("+")[-1]
+                        if font_name:
+                            fonts.add(font_name)
+            metrics.append(
+                {
+                    "width": page.rect.width,
+                    "height": page.rect.height,
+                    "images": len(page.get_images(full=True)),
+                    "fonts": fonts,
+                    "line_boxes": line_boxes,
+                    "line_count": len(line_boxes),
+                }
+            )
+    finally:
+        doc.close()
+
+    try:
+        pdfplumber = require_package("pdfplumber")
+        with pdfplumber.open(BytesIO(pdf_data)) as pdf:
+            for index, page in enumerate(pdf.pages[:max_pages]):
+                if index < len(metrics):
+                    metrics[index]["tables"] = len(page.find_tables() or [])
+    except Exception:
+        for page_metrics in metrics:
+            page_metrics["tables"] = None
+    return metrics
+
+
+def _position_accuracy(source: dict[str, Any], converted: dict[str, Any]) -> float:
+    source_lines = source.get("line_boxes", [])
+    converted_lines = converted.get("line_boxes", [])
+    if not source_lines and not converted_lines:
+        return 1.0
+    if not source_lines or not converted_lines:
+        return 0.0
+    comparable = min(len(source_lines), len(converted_lines), 80)
+    width = max(1.0, float(source.get("width", 1)))
+    height = max(1.0, float(source.get("height", 1)))
+    errors = []
+    for index in range(comparable):
+        sx0, sy0, sx1, sy1 = source_lines[index]
+        cx0, cy0, cx1, cy1 = converted_lines[index]
+        source_center = ((sx0 + sx1) / 2 / width, (sy0 + sy1) / 2 / height)
+        converted_center = ((cx0 + cx1) / 2 / width, (cy0 + cy1) / 2 / height)
+        errors.append(abs(source_center[0] - converted_center[0]) + abs(source_center[1] - converted_center[1]))
+    count_penalty = abs(len(source_lines) - len(converted_lines)) / max(len(source_lines), len(converted_lines), 1)
+    mean_error = (sum(errors) / max(1, len(errors))) + (count_penalty * 0.25)
+    return max(0.0, min(1.0, 1.0 - mean_error))
+
+
+def _format_pdf_to_word_qa_report(report: dict[str, Any]) -> str:
+    lines = [
+        "PDF to Word Visual QA Report",
+        f"Status: {report['status']}",
+        f"Threshold: {report['threshold']:.0%}",
+    ]
+    if report.get("overall_similarity") is not None:
+        lines.append(f"Overall visual similarity: {report['overall_similarity']:.1%}")
+    if report.get("layout_similarity") is not None:
+        lines.append(f"Layout similarity: {report['layout_similarity']:.1%}")
+    if report.get("text_positioning_accuracy") is not None:
+        lines.append(f"Text positioning accuracy: {report['text_positioning_accuracy']:.1%}")
+    lines.append(f"Source pages checked: {report.get('source_page_count', 0)}")
+    lines.append(f"Converted pages checked: {report.get('converted_page_count', 0)}")
+    if report.get("page_scores"):
+        lines.append("Per-page visual similarity:")
+        for page in report["page_scores"]:
+            lines.append(f"  Page {page['page']}: {page['similarity']:.1%}")
+    for title, key in [
+        ("Missing elements", "missing_elements"),
+        ("Layout mismatches", "layout_mismatches"),
+        ("Font substitutions", "font_substitutions"),
+        ("Table differences", "table_differences"),
+        ("Image differences", "image_differences"),
+        ("Alignment issues", "alignment_issues"),
+    ]:
+        values = report.get(key) or []
+        lines.append(f"{title}:")
+        lines.extend(f"  - {value}" for value in values)
+        if not values:
+            lines.append("  - None detected by automated checks")
+    if report.get("messages"):
+        lines.append("Messages:")
+        lines.extend(f"  - {value}" for value in report["messages"])
+    return "\n".join(lines)
+
+
+def _verify_pdf_to_word_visual_similarity(source_pdf: bytes, docx_data: bytes, fields: dict[str, Any]) -> dict[str, Any]:
+    threshold = float(fields.get("pdf_to_word_min_similarity", 0.95))
+    source_page_count = 0
+    try:
+        fitz = get_fitz()
+        source_doc = fitz.open(stream=source_pdf, filetype="pdf")
+        source_page_count = source_doc.page_count
+        source_doc.close()
+    except Exception:
+        source_page_count = 0
+    report: dict[str, Any] = {
+        "status": "skipped",
+        "threshold": threshold,
+        "overall_similarity": None,
+        "layout_similarity": None,
+        "text_positioning_accuracy": None,
+        "page_scores": [],
+        "missing_elements": [],
+        "layout_mismatches": [],
+        "font_substitutions": [],
+        "table_differences": [],
+        "image_differences": [],
+        "alignment_issues": [],
+        "messages": [],
+        "source_page_count": source_page_count,
+        "converted_page_count": 0,
+    }
+
+    if not _find_libreoffice():
+        report["messages"].append("LibreOffice was not found on PATH, so visual comparison was skipped gracefully.")
+        report["messages"].append('Install LibreOffice and ensure soffice is available, for example: "C:\\Program Files\\LibreOffice\\program\\soffice.exe".')
+        return report
+
+    verification_pdf = _libreoffice_convert(
+        _MemoryUpload("converted.docx", docx_data),
+        "pdf",
+        {**fields, "use_libreoffice": True, "conversion_timeout_seconds": fields.get("conversion_timeout_seconds", 120)},
     )
+    if not verification_pdf:
+        report["messages"].append("LibreOffice was found, but it did not render the generated DOCX back to PDF.")
+        return report
+
+    source_pages = _render_pdf_similarity_pages(source_pdf)
+    converted_pages = _render_pdf_similarity_pages(verification_pdf)
+    if not source_pages or not converted_pages:
+        report["messages"].append("Visual QA could not render one or more documents for image comparison.")
+        return report
+
+    page_scores = []
+    for index, (source_page, converted_page) in enumerate(zip(source_pages, converted_pages), start=1):
+        page_scores.append({"page": index, "similarity": _image_similarity(source_page, converted_page)})
+    page_count_penalty = abs(len(source_pages) - len(converted_pages)) * 0.05
+    visual_similarity = max(0.0, (sum(page["similarity"] for page in page_scores) / len(page_scores)) - page_count_penalty)
+
+    source_metrics = _pdf_page_metrics(source_pdf)
+    converted_metrics = _pdf_page_metrics(verification_pdf)
+    compared_metrics = list(zip(source_metrics, converted_metrics))
+    position_scores = [_position_accuracy(source, converted) for source, converted in compared_metrics]
+    text_positioning = sum(position_scores) / len(position_scores) if position_scores else None
+
+    for index, (source, converted) in enumerate(compared_metrics, start=1):
+        if source.get("images", 0) > converted.get("images", 0):
+            report["image_differences"].append(
+                f"Page {index}: source has {source.get('images', 0)} images, converted render has {converted.get('images', 0)}."
+            )
+        if source.get("tables") is not None and converted.get("tables") is not None and source.get("tables") != converted.get("tables"):
+            report["table_differences"].append(
+                f"Page {index}: source has {source.get('tables')} detected tables, converted render has {converted.get('tables')}."
+            )
+        missing_fonts = sorted(source.get("fonts", set()) - converted.get("fonts", set()))
+        if missing_fonts:
+            report["font_substitutions"].append(f"Page {index}: missing or substituted fonts: {', '.join(missing_fonts[:8])}.")
+        if position_scores and position_scores[index - 1] < threshold:
+            report["alignment_issues"].append(f"Page {index}: text positioning score {position_scores[index - 1]:.1%}.")
+
+    if len(source_pages) != len(converted_pages):
+        report["layout_mismatches"].append(f"Page count changed from {len(source_pages)} to {len(converted_pages)}.")
+    clipped_pages = [page["page"] for page in page_scores if page["similarity"] < threshold]
+    if clipped_pages:
+        report["layout_mismatches"].append(f"Pages below threshold: {', '.join(map(str, clipped_pages))}.")
+
+    report.update(
+        {
+            "status": "passed" if visual_similarity >= threshold and not report["layout_mismatches"] else "failed",
+            "overall_similarity": visual_similarity,
+            "layout_similarity": visual_similarity,
+            "text_positioning_accuracy": text_positioning,
+            "page_scores": page_scores,
+            "source_page_count": len(source_pages),
+            "converted_page_count": len(converted_pages),
+        }
+    )
+    return report
+
+
+def _convert_pdf_to_docx_with_pdf2docx(input_path: Path, output_path: Path, password: str | None) -> str:
+    pdf2docx = require_package("pdf2docx", "pdf2docx")
+    converter = None
+    try:
+        try:
+            converter = pdf2docx.Converter(str(input_path), password=password)
+        except TypeError:
+            converter = pdf2docx.Converter(str(input_path))
+        converter.convert(str(output_path), start=0, end=None, multi_processing=False)
+    finally:
+        if converter is not None:
+            converter.close()
+    return "pdf2docx"
+
+
+def _convert_pdf_to_docx_with_aspose(input_path: Path, output_path: Path) -> str:
+    words = require_package("aspose.words", "aspose-words")
+    document = words.Document(str(input_path))
+    document.save(str(output_path), words.SaveFormat.DOCX)
+    return "aspose-words"
+
+
+def _convert_pdf_to_docx_enterprise(input_path: Path, output_path: Path, password: str | None, fields: dict[str, Any]) -> str:
+    engine = str(fields.get("pdf_to_word_engine") or os.getenv("PDF_TO_WORD_ENGINE", "auto")).strip().lower()
+    if engine in {"aspose", "aspose-words", "aspose.words"}:
+        return _convert_pdf_to_docx_with_aspose(input_path, output_path)
+    if engine in {"adobe", "adobe-pdf-services"}:
+        raise UserFacingError(
+            "Adobe PDF Services is not configured in this local app. Configure an Adobe provider adapter or set PDF_TO_WORD_ENGINE=pdf2docx."
+        )
+    if engine not in {"auto", "pdf2docx", "local"}:
+        raise UserFacingError("PDF_TO_WORD_ENGINE must be one of: auto, pdf2docx, aspose, adobe.")
+    return _convert_pdf_to_docx_with_pdf2docx(input_path, output_path, password)
+
+
+def _pdf_to_word_high_fidelity(file: Any, fields: dict[str, Any]) -> dict[str, Any]:
+    password = fields.get("password", "") or None
+    base_name = safe_base_name(file.name)
+    source_pdf = read_bytes(file)
+
+    with tempfile.TemporaryDirectory(prefix="pdf-automation-pdf2docx-") as tmp:
+        temp_dir = Path(tmp)
+        input_path = temp_dir / f"{base_name}.pdf"
+        output_path = temp_dir / f"{base_name}.docx"
+        input_path.write_bytes(source_pdf)
+
+        engine_used = _convert_pdf_to_docx_enterprise(input_path, output_path, password, fields)
+
+        if not output_path.exists() or output_path.stat().st_size == 0:
+            raise UserFacingError("The high-fidelity PDF to Word converter did not produce a DOCX output.")
+
+        docx_data = output_path.read_bytes()
+        qa_report = _verify_pdf_to_word_visual_similarity(source_pdf, docx_data, fields)
+        qa_report_text = _format_pdf_to_word_qa_report(qa_report)
+        similarity = qa_report.get("overall_similarity")
+        if qa_report["status"] == "failed":
+            raise UserFacingError(
+                "Visual QA failed and the DOCX was not returned because it did not meet the formatting requirement.\n\n"
+                f"{qa_report_text}"
+            )
+
+        result = make_download(f"{base_name}.docx", docx_data, MIME_TYPES["docx"])
+        return _add_result_note(
+            result,
+            f"Used {engine_used} high-fidelity editable conversion. Full-page screenshot conversion remains disabled.\n\n"
+            f"{qa_report_text}",
+        )
 
 
 def _pdf_to_word_editable(file: Any, source: Any, fields: dict[str, Any]) -> dict[str, Any]:
     docx = require_package("docx", "python-docx")
     shared = __import__("docx.shared", fromlist=["Pt", "RGBColor"])
+    enum_section = __import__("docx.enum.section", fromlist=["WD_SECTION"])
 
     if is_scanned_pdf(source):
-        raise UserFacingError("This document appears scanned. Use visual-fidelity mode or run OCR before editable conversion.")
+        raise UserFacingError(
+            "This document appears scanned. Run OCR PDF first, then convert the OCR output to Word. "
+            "Image-backed DOCX conversion is disabled because PDF to Word must remain editable."
+        )
 
     document = docx.Document()
     if fields.get("include_conversion_metadata"):
@@ -661,80 +1054,111 @@ def _pdf_to_word_editable(file: Any, source: Any, fields: dict[str, Any]) -> dic
         document.core_properties.keywords = "pdf, conversion, editable"
 
     extracted_any_text = False
-    try:
-        pdfplumber = require_package("pdfplumber")
-    except UserFacingError:
-        pdfplumber = None
-
-    table_pages: dict[int, list[list[list[str]]]] = {}
-    if pdfplumber:
-        try:
-            with pdfplumber.open(BytesIO(read_bytes(file))) as pdf:
-                for index, page in enumerate(pdf.pages):
-                    table_pages[index] = page.extract_tables() or []
-        except Exception:
-            table_pages = {}
+    table_pages = _table_data_by_page(file)
 
     for page_index, page in enumerate(source):
-        if page_index:
-            document.add_page_break()
+        section = document.sections[-1] if page_index == 0 else document.add_section(enum_section.WD_SECTION.NEW_PAGE)
+        _configure_docx_page(section, page.rect.width, page.rect.height, margin=0)
+
+        page_tables = table_pages.get(page_index, [])
+        links = [
+            {
+                "bbox": tuple(link.get("from")) if link.get("from") else None,
+                "uri": link.get("uri"),
+            }
+            for link in page.get_links()
+            if link.get("uri")
+        ]
+        items: list[dict[str, Any]] = []
         blocks = page.get_text("dict").get("blocks", [])
         for block in blocks:
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
-                paragraph = document.add_paragraph()
-                paragraph.paragraph_format.space_after = shared.Pt(2)
-                for span in line.get("spans", []):
-                    text = span.get("text", "")
-                    if not text:
-                        continue
-                    extracted_any_text = True
-                    run = paragraph.add_run(text)
-                    font_name = str(span.get("font", ""))
-                    flags = int(span.get("flags", 0))
-                    run.bold = bool(flags & 16 or "bold" in font_name.lower())
-                    run.italic = bool(flags & 2 or "italic" in font_name.lower() or "oblique" in font_name.lower())
-                    run.font.size = shared.Pt(max(1, float(span.get("size", 11))))
-                    color = _pdf_color_to_rgb(span.get("color"))
-                    if color:
-                        run.font.color.rgb = shared.RGBColor(*color)
-                    if font_name:
-                        run.font.name = font_name.split("+")[-1]
+                line_bbox = tuple(line.get("bbox", (0, 0, 0, 0)))
+                if any(_bbox_intersects(line_bbox, table_info["bbox"]) for table_info in page_tables):
+                    continue
+                items.append({"type": "line", "bbox": line_bbox, "line": line})
 
-        for table_data in table_pages.get(page_index, []):
-            if not table_data:
-                continue
-            rows = len(table_data)
-            cols = max(len(row or []) for row in table_data)
-            if rows and cols:
-                table = document.add_table(rows=rows, cols=cols)
-                table.style = "Table Grid"
-                for row_index, row in enumerate(table_data):
-                    for col_index in range(cols):
-                        value = row[col_index] if row and col_index < len(row) and row[col_index] is not None else ""
-                        table.cell(row_index, col_index).text = str(value)
+        for table_info in page_tables:
+            items.append({"type": "table", "bbox": table_info["bbox"], "table": table_info})
+
+        seen_images: set[tuple[int, int, int, int, int]] = set()
+        for image in page.get_images(full=True):
+            xref = image[0]
+            for rect in page.get_image_rects(xref):
+                image_key = (xref, int(rect.x0), int(rect.y0), int(rect.x1), int(rect.y1))
+                if image_key in seen_images:
+                    continue
+                seen_images.add(image_key)
+                extracted = source.extract_image(xref)
+                items.append(
+                    {
+                        "type": "image",
+                        "bbox": (rect.x0, rect.y0, rect.x1, rect.y1),
+                        "image": extracted["image"],
+                    }
+                )
+
+        previous_bottom = 0.0
+        for item in sorted(items, key=lambda value: (value["bbox"][1], value["bbox"][0])):
+            bbox = item["bbox"]
+            top_gap = max(0, bbox[1] - previous_bottom)
+            if item["type"] == "line":
+                paragraph = document.add_paragraph()
+                paragraph.paragraph_format.left_indent = shared.Pt(max(0, bbox[0]))
+                paragraph.paragraph_format.right_indent = shared.Pt(max(0, page.rect.width - bbox[2]))
+                paragraph.paragraph_format.space_before = shared.Pt(min(top_gap, 36))
+                paragraph.paragraph_format.space_after = shared.Pt(0)
+                paragraph.paragraph_format.line_spacing = 1
+                paragraph.alignment = _line_alignment(bbox, page.rect.width)
+
+                for span in item["line"].get("spans", []):
+                    span_bbox = tuple(span.get("bbox", bbox))
+                    hyperlink = next(
+                        (link["uri"] for link in links if link["bbox"] and _bbox_intersects(span_bbox, link["bbox"])),
+                        None,
+                    )
+                    if _add_styled_run(paragraph, span, shared, hyperlink):
+                        extracted_any_text = True
+            elif item["type"] == "table":
+                if top_gap > 2:
+                    spacer = document.add_paragraph()
+                    spacer.paragraph_format.space_before = shared.Pt(min(top_gap, 36))
+                _add_native_table(document, item["table"], shared)
+            elif item["type"] == "image":
+                paragraph = document.add_paragraph()
+                paragraph.paragraph_format.left_indent = shared.Pt(max(0, bbox[0]))
+                paragraph.paragraph_format.space_before = shared.Pt(min(top_gap, 36))
+                run = paragraph.add_run()
+                run.add_picture(BytesIO(_image_bytes_for_docx(item["image"])), width=shared.Pt(max(1, bbox[2] - bbox[0])))
+            previous_bottom = max(previous_bottom, bbox[3])
 
     if not extracted_any_text:
-        raise UserFacingError("No selectable PDF text was found. Use visual-fidelity mode or run OCR before editable conversion.")
+        raise UserFacingError(
+            "No selectable PDF text was found. Run OCR PDF first, then convert the OCR output to Word. "
+            "Image-backed DOCX conversion is disabled because PDF to Word must remain editable."
+        )
 
     output = BytesIO()
     document.save(output)
     result = make_download(f"{safe_base_name(file.name)}.docx", output.getvalue(), MIME_TYPES["docx"])
     return _add_result_note(
         result,
-        "Used editable PDF to Word extraction. Text styling, colors, and detected tables are preserved where the PDF exposes structured text; complex absolute layout may still differ from the source.",
+        "Used high-fidelity editable PDF to Word extraction. Text is real Word text, detected tables are native Word tables, hyperlinks are preserved where link regions are detectable, and extracted images are inserted as editable Word image objects. Full-page screenshot conversion is disabled.",
     )
 
 
 def pdf_to_word(files: list[Any], fields: dict[str, Any]) -> dict[str, Any]:
     ensure_pdf_files(files)
     source = read_pdf(files[0], fields.get("password", ""))
-    mode = fields.get("pdf_to_word_mode", "Visual fidelity (image-backed)")
     try:
-        if mode.startswith("Editable"):
-            return _pdf_to_word_editable(files[0], source, fields)
-        return _pdf_to_word_visual(files[0], source, fields)
+        if is_scanned_pdf(source):
+            raise UserFacingError(
+                "This document appears scanned. Run OCR PDF first, then convert the OCR output to Word. "
+                "Image-backed DOCX conversion is disabled because PDF to Word must remain editable."
+            )
+        return _pdf_to_word_high_fidelity(files[0], fields)
     finally:
         source.close()
 

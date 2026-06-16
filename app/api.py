@@ -136,7 +136,9 @@ async def convert(
     page_range: Annotated[str, Form()] = "",
     html_source: Annotated[str, Form()] = "",
     text_source: Annotated[str, Form()] = "",
-    pdf_to_word_mode: Annotated[str, Form()] = "Visual fidelity (image-backed)",
+    pdf_to_word_mode: Annotated[str, Form()] = "Editable text and tables",
+    pdf_to_word_engine: Annotated[str, Form()] = "auto",
+    pdf_to_word_min_similarity: Annotated[float, Form()] = 0.95,
     image_export_scale: Annotated[float, Form()] = 2.0,
     use_libreoffice: Annotated[bool, Form()] = True,
 ) -> StreamingResponse:
@@ -167,6 +169,8 @@ async def convert(
         "html_source": html_source,
         "text_source": text_source,
         "pdf_to_word_mode": pdf_to_word_mode,
+        "pdf_to_word_engine": pdf_to_word_engine,
+        "pdf_to_word_min_similarity": pdf_to_word_min_similarity,
         "image_export_scale": image_export_scale,
         "use_libreoffice": use_libreoffice,
     }

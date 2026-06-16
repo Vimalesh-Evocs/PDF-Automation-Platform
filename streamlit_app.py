@@ -557,12 +557,18 @@ def render_dynamic_controls(operation: str) -> dict:
             fields["image_export_scale"] = st.slider("Render quality scale", 1.0, 4.0, 2.0, 0.25)
 
         if operation == "PDF to Word":
-            fields["pdf_to_word_mode"] = st.selectbox(
-                "Conversion mode",
-                ["Visual fidelity (image-backed)", "Editable text (best effort)"],
+            fields["pdf_to_word_mode"] = "Editable text and tables"
+            fields["pdf_to_word_engine"] = st.selectbox(
+                "Conversion engine",
+                ["auto", "pdf2docx", "aspose"],
+                help="auto/pdf2docx use the local layout-aware engine. aspose requires the optional aspose-words package and license.",
             )
-            if fields["pdf_to_word_mode"].startswith("Visual"):
-                fields["pdf_render_scale"] = st.slider("Word page render scale", 1.0, 4.0, 2.4, 0.25)
+            fields["pdf_to_word_min_similarity"] = st.slider("Minimum visual QA similarity", 0.90, 0.99, 0.95, 0.01)
+            st.info(
+                "PDF to Word uses pdf2docx for layout-aware editable conversion, then renders the DOCX "
+                "back to PDF with LibreOffice for visual comparison. Jobs below the similarity threshold fail. "
+                "It never inserts full-page screenshots. For scanned PDFs, run OCR PDF first."
+            )
 
         if operation in {"Word to PDF", "PowerPoint to PDF", "Excel to PDF"}:
             fields["use_libreoffice"] = st.checkbox("Use native Office renderer when available", value=True)
@@ -1049,4 +1055,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
